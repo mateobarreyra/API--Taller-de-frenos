@@ -4,21 +4,7 @@ API REST en Go con Clean Architecture para la gestion operativa y financiera de 
 
 Arquitectura y estructura del proyecto
 
-El proyecto aplica estrictamente la regla de dependencia hacia el nucleo (domain), aislando la logica financiera de los detalles de transporte HTTP y persistencia SQL:
-
-├── cmd/api/                   # Punto de entrada, inyeccion de dependencias y graceful shutdown
-├── domain/                    # Entidades puras, errores semanticos y puertos (interfaces)
-├── application/               # Casos de uso, DTOs, aritmetica en centavos y tests unitarios
-├── infrastructure/
-│   ├── postgres/              # Adaptadores PostgreSQL, sqlc y SQLUnitOfWork (ACID)
-│   └── export/                # Generacion de comprobantes PDF (fpdf) y reportes CSV
-├── interfaces/http/
-│   ├── handlers/              # Controladores RESTful y contratos JSON uniformes
-│   └── middleware/            # JWT Auth, RBAC, Idempotency-Key, Prometheus RED, CORS y slog
-├── db/schema/                 # Esquema relacional PostgreSQL y queries tipadas (sqlc)
-├── docs/openapi.yaml          # Especificacion OpenAPI 3.0.3
-├── monitoring/prometheus.yml  # Configuracion de scraping de metricas
-└── tests/e2e.hurl             # Suite automatizada de pruebas End-to-End
+El proyecto aplica estrictamente la regla de dependencia hacia el nucleo (domain), aislando la logica financiera de los detalles de transporte HTTP y persistencia SQL
 
 Capacidades principales
 
