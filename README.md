@@ -1,75 +1,71 @@
-# Capitulo 1: Base de Datos, sqlc y Entorno de Desarrollo
+Capitulo 2: Dominio, Puertos y Unit of Work en PostgreSQL
 
-En esta primera etapa se preparo la estructura base del proyecto taller-frenos-api, la base de datos en PostgreSQL, el esquema relacional inicial, las consultas SQL tipadas con sqlc y la automatizacion del entorno de desarrollo.
+En esta segunda etapa se implemento el nucleo del negocio en domain/ y los adaptadores de persistencia en infrastructure/postgres/, aplicando la regla de dependencia de Onion / Clean Architecture y el patron Unit of Work para asegurar transacciones atomicas (ACID) sin acoplar la logica de negocio a sqlc ni a database/sql.
 
-Estructura del proyecto y dependencias
+Arquitectura y regla de dependencia
 
-Se organizo el repositorio separando responsabilidades desde el inicio:
+Se separo el centro de la aplicacion de los detalles de infraestructura mediante inversion de dependencias:
 
-cmd/api: punto de entrada de la aplicacion.
+domain/: define las entidades puras, los errores del negocio y las interfaces de persistencia. No importa librerias externas ni paquetes de base de datos o HTTP; solo utiliza paquetes de la biblioteca estandar de Go (context, errors, time).
 
-domain: entidades del negocio, errores de dominio e interfaces de persistencia.
+infrastructure/postgres/: depende de domain/ para implementar sus interfaces y adaptar las consultas generadas por sqlc.
 
-application: casos de uso y contratos de entrada y salida (DTOs).
+Entidades y errores del dominio (domain/entities.go y domain/errors.go)
 
-infrastructure/postgres: conexion a base de datos, queries SQL, codigo generado por sqlc y manejo de transacciones.
+En domain/errors.go se definieron errores semanticos propios del taller de frenos (ErrNotFound, ErrConflict, ErrValidacion, ErrStockInsuficiente, ErrOrdenNoAbierta, ErrRecargoInvalido y ErrCredencialesInvalidas) para desacoplar las reglas del negocio de los errores tecnicos de SQL.
 
-infrastructure/export: generacion de comprobantes PDF y reportes CSV.
+En domain/entities.go se modelaron las estructuras centrales del dominio con montos expresados en centavos (int64):
 
-interfaces/http: handlers REST y middlewares (autenticacion, roles, idempotencia y metricas).
+Usuario: datos de acceso y rol (admin u operador).
 
-db/schema y db/migrations: definicion del esquema SQL y migraciones versionadas.
+Repuesto: codigo, nombre, categoria, stock actual, stock minimo y precios de costo y venta en centavos.
 
-docs y tests: documentacion OpenAPI y pruebas end-to-end con Hurl.
+OrdenTrabajo: datos del cliente y vehiculo, estado de la orden, porcentaje de recargo (0, 3 o 5) y desglose de subtotales, recargo, neto e IVA.
 
-Se inicializo el modulo Go (taller-frenos-api) y se instalaron las dependencias principales: pgx/v5 para PostgreSQL, golang-jwt/jwt/v5 para tokens JWT, golang.org/x/crypto para hash de contraseñas con bcrypt, prometheus/client_golang para metricas y go-pdf/fpdf para generacion de PDF.
+ItemOrden: renglones de una orden diferenciando mano de obra de repuestos.
 
-Variables de entorno y control de versiones
+MovimientoCaja y ResumenCaja: asientos de ingresos o egresos y balance del periodo.
 
-Para evitar subir credenciales al repositorio, se configuro .gitignore ignorando el archivo .env, la carpeta temporal tmp/ y el binario compilado. Como referencia publica se incluyo .env.example con las variables necesarias para levantar el servidor y conectarse a la base de datos.
+IdempotencyRecord: registro de peticiones procesadas para evitar duplicados ante reintentos.
 
-Base de datos PostgreSQL y esquema inicial
+Puertos de persistencia y contrato Unit of Work (domain/repositories.go)
 
-Se creo la base de datos taller_frenos_db junto con un usuario dedicado (taller_user) con permisos sobre el esquema public. En db/schema/schema.sql se definieron 6 tablas con restricciones CHECK, claves foraneas e indices:
+Se declararon las interfaces de salida que consumiran los casos de uso:
 
-usuarios: credenciales de acceso y rol (admin u operador).
+UsuarioRepository, RepuestoRepository, OrdenRepository, CajaRepository e IdempotencyRepository.
 
-repuestos: catalogo de piezas del taller de frenos, stock actual, stock minimo y precios.
+RepositoryProvider: agrupa el acceso a todos los repositorios vinculados a una misma unidad transaccional.
 
-ordenes_trabajo: datos del vehiculo y cliente, estado de la orden (abierta, completada, cancelada), porcentaje de recargo (0, 3 o 5) y desglose de subtotales, neto e IVA.
+UnitOfWork: define el contrato Execute(ctx, fn) para ejecutar multiples operaciones de escritura dentro de una transaccion atomica sin exponer sql.Tx al resto de la aplicacion.
 
-orden_items: detalle de cada orden diferenciando mano de obra de repuestos consumidos.
+Pool de conexiones PostgreSQL (infrastructure/postgres/db.go)
 
-movimientos_caja: registro de ingresos y egresos categorizados por rubro operativo.
+Se implemento ConnectDB utilizando database/sql junto con el driver pgx/v5/stdlib. Se configuro el pool de conexiones (maximo 25 conexiones abiertas, 5 inactivas y tiempo de vida de 5 minutos) y se valido la disponibilidad inicial de PostgreSQL mediante PingContext con un timeout de 5 segundos.
 
-idempotency_keys: almacenamiento de respuestas para evitar operaciones duplicadas ante reintentos HTTP.
+Adaptadores de repositorio y mapeo de errores (infrastructure/postgres/repositories.go)
 
-Todos los importes monetarios se almacenan en centavos usando tipo BIGINT para operar con aritmetica entera exacta y evitar errores de redondeo de punto flotante.
+Se implementaron los cinco repositorios concretos (usuarioRepo, repuestoRepo, ordenRepo, cajaRepo e idempotencyRepo) delegando las consultas al codigo tipado de sqlc:
 
-Consultas SQL tipadas con sqlc
+Conversion entre tipos SQL anulables (sql.NullInt32, sql.NullTime) y punteros o tipos limpios de Go en domain/.
 
-A partir de sqlc.yaml, se escribieron las consultas parametrizadas en infrastructure/postgres/queries/ (usuarios.sql, repuestos.sql, ordenes.sql, caja.sql e idempotency.sql) y se compilaron con sqlc generate hacia infrastructure/postgres/sqlc/. Esto genera structs e interfaces Go verificados en tiempo de compilacion y previene inyecciones SQL.
+Bloqueo pesimista de filas mediante GetByIDForUpdate (SELECT ... FOR UPDATE) para evitar condiciones de carrera al descontar stock.
 
-Automatizacion con Makefile y Air
+Traduccion centralizada de errores de base de datos con mapDBError, convirtiendo sql.ErrNoRows en domain.ErrNotFound y el codigo PostgreSQL 23505 (violacion de unicidad) en domain.ErrConflict.
 
-Se configuro .air.toml para recompilar y reiniciar el servidor automaticamente al modificar archivos Go o SQL durante el desarrollo. En el Makefile se centralizaron los comandos principales del flujo de trabajo:
+Implementacion del patron Unit of Work (infrastructure/postgres/uow.go)
 
-make db-schema: aplica db/schema/schema.sql en PostgreSQL.
+Se implemento SQLUnitOfWork sobre *sql.DB con dos modos de uso:
 
-make generate: ejecuta sqlc generate.
+Store(): devuelve los repositorios respaldados por el pool general para operaciones simples fuera de transaccion explicita.
 
-make migrate y make apply: generan y aplican migraciones versionadas con Atlas.
-
-make build y make run: compilan el binario y levantan el servidor con Air.
-
-make test y make test-e2e: ejecutan pruebas unitarias con detector de race conditions y pruebas E2E con Hurl.
+Execute(ctx, fn): inicia una transaccion SQL con BeginTx, construye un sqlStore respaldado por sql.Tx, ejecuta Rollback() automatico si ocurre cualquier error y confirma los cambios con Commit() cuando todas las operaciones finalizan correctamente.
 
 Verificacion del capitulo
 
-Para comprobar que el entorno quedo operativo desde la raiz del proyecto:
+Para comprobar la compilacion, el aislamiento del dominio y la integridad de dependencias desde la raiz del proyecto:
 
-Crear las tablas: make db-schema
+Sincronizar dependencias: go mod tidy
 
-Verificar relaciones en PostgreSQL: psql -U taller_user -h localhost -d taller_frenos_db -c "\dt"
+Compilar y verificar los paquetes: go build ./domain/... ./infrastructure/postgres/... && go vet ./domain/... ./infrastructure/postgres/...
 
-Generar el codigo Go desde SQL: make generate
+Comprobar que domain solo importa paquetes estandar: go list -f '{{.Imports}}' ./domain
