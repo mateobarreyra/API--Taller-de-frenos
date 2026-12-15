@@ -34,8 +34,11 @@ func WriteError(w http.ResponseWriter, err error) {
 	case errors.Is(err, domain.ErrValidacion), errors.Is(err, domain.ErrRecargoInvalido):
 		status = http.StatusBadRequest
 		msg = err.Error()
-	case errors.Is(err, domain.ErrCredencialesInvalidas):
+	case errors.Is(err, domain.ErrCredencialesInvalidas), errors.Is(err, domain.ErrNoAutorizado):
 		status = http.StatusUnauthorized
+		msg = err.Error()
+	case errors.Is(err, domain.ErrProhibido):
+		status = http.StatusForbidden
 		msg = err.Error()
 	case errors.Is(err, domain.ErrNotFound):
 		status = http.StatusNotFound

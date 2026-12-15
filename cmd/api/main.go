@@ -56,15 +56,26 @@ func main() {
 	uow := postgres.NewSQLUnitOfWork(db)
 	store := uow.Store()
 
+	jwtSecret := getEnv("JWT_SECRET", "cambia-esta-clave-secreta-en-produccion-2026")
+	adminUser := getEnv("ADMIN_USER", "admin")
+	adminPass := getEnv("ADMIN_PASS", "AdminTaller2026")
+
+	authUC := application.NewAuthUseCase(store.Usuarios(), jwtSecret)
+	if err := authUC.EnsureAdminInicial(ctx, adminUser, adminPass); err != nil {
+		slog.Error("no se pudo inicializar el usuario administrador", "error", err)
+		os.Exit(1)
+	}
+
 	repuestosUC := application.NewRepuestosUseCase(store.Repuestos(), uow)
 	ordenesUC := application.NewOrdenesUseCase(store.Ordenes(), uow)
 	cajaUC := application.NewCajaUseCase(store.Caja())
 
 	router := httpiface.NewRouter(httpiface.Handlers{
+		Auth:      handlers.NewAuthHandler(authUC),
 		Repuestos: handlers.NewRepuestosHandler(repuestosUC),
 		Ordenes:   handlers.NewOrdenesHandler(ordenesUC),
 		Caja:      handlers.NewCajaHandler(cajaUC),
-	}, store.Idempotency())
+	}, authUC, store.Idempotency())
 
 	port := getEnv("APP_PORT", "8080")
 	server := &http.Server{
