@@ -1,61 +1,51 @@
-Capitulo 3: Casos de Uso, DTOs y Logica Financiera del Taller
+Capitulo 4: Capa HTTP REST, Idempotencia, CORS y Graceful Shutdown
 
-En esta tercera etapa se implemento la capa de logica de aplicacion en application/, respetando la regla de dependencia de Clean Architecture: este paquete depende unicamente de las interfaces y entidades definidas en domain/ y de la biblioteca estandar de Go, sin importar detalles de HTTP ni de base de datos.
+En esta cuarta etapa se construyo la capa de presentacion HTTP en interfaces/http/ y el punto de entrada del servidor en cmd/api/main.go. Los handlers actuan unicamente como adaptadores de frontera entre HTTP y los casos de uso de application/, delegando toda la logica de negocio y trabajando exclusivamente con DTOs.
 
-Desacoplamiento mediante DTOs (application/dto.go)
+Respuestas uniformes y traduccion de errores (interfaces/http/handlers/response.go)
 
-Se definieron estructuras de transferencia de datos (Data Transfer Objects) para separar el contrato externo de la API de las entidades internas del dominio:
+Se estandarizo la comunicacion JSON y el manejo de errores en toda la API:
 
-Repuestos: CrearRepuestoRequest, AjustarStockRequest y RepuestoResponse (incluye el indicador calculado stock_bajo cuando el stock actual es menor o igual al minimo).
+WriteJSON: serializa todas las respuestas exitosas bajo el formato uniforme {"data": ...} con cabecera Content-Type application/json.
 
-Ordenes de trabajo: CrearOrdenRequest, CrearItemOrdenRequest, CerrarOrdenRequest, OrdenResponse e ItemOrdenResponse (calcula subtotal_centavos por renglon).
+WriteError: traduce los errores semanticos del dominio a codigos de estado HTTP sin exponer detalles internos de PostgreSQL (400 Bad Request para validaciones y recargos invalidos, 401 Unauthorized para credenciales, 404 Not Found para recursos inexistentes, 409 Conflict para conflictos de unicidad, stock insuficiente u ordenes ya cerradas, y 500 Internal Server Error para fallos no controlados).
 
-Caja: RegistrarEgresoRequest, MovimientoCajaResponse y ResumenCajaResponse.
+DecodeJSON y ParseIDParam: decodifican el cuerpo JSON rechazando campos desconocidos (DisallowUnknownFields) y validan identificadores numericos positivos en las rutas.
 
-Mappers explicitos (MapRepuestoToDTO, MapOrdenToDTO y MapMovimientoToDTO) para transformar entidades del dominio hacia los contratos de respuesta.
+Handlers RESTful por recurso (interfaces/http/handlers/)
 
-Gestion de inventario de repuestos (application/repuestos_usecase.go)
+Se implementaron tres manejadores desacoplados que traducen peticiones HTTP a DTOs de entrada y salida:
 
-Se implemento RepuestosUseCase para administrar el catalogo y las existencias del taller:
+repuestos_handler.go: gestiona GET /api/v1/repuestos (con filtro opcional ?stock_bajo=true), POST /api/v1/repuestos y PATCH /api/v1/repuestos/{id}/stock.
 
-Crear: normaliza codigo en mayusculas y categoria en minusculas, valida categorias permitidas (pastillas, discos, campanas, hidraulica, liquidos, otros) y rechaza stocks o precios negativos.
+ordenes_handler.go: gestiona GET /api/v1/ordenes (con filtro opcional ?estado=abierta|completada|cancelada), POST /api/v1/ordenes, GET /api/v1/ordenes/{id}, POST /api/v1/ordenes/{id}/cerrar y POST /api/v1/ordenes/{id}/cancelar.
 
-Listar: devuelve el inventario completo o filtrado por articulos con stock bajo.
+caja_handler.go: gestiona POST /api/v1/caja/egresos y GET /api/v1/caja/resumen (con parametro opcional ?mes=YYYY-MM).
 
-AjustarStock: ejecuta una transaccion mediante UnitOfWork bloqueando la fila del repuesto con GetByIDForUpdate (SELECT ... FOR UPDATE) para impedir que un descuento deje el stock en valores negativos.
+Middlewares transversales (interfaces/http/middleware/)
 
-Ordenes de trabajo y cierre financiero transaccional (application/ordenes_usecase.go)
+Se incorporaron middlewares encadenados sobre el enrutador principal:
 
-Se implemento OrdenesUseCase para gestionar el ciclo de vida completo de una orden de reparacion:
+CORS (cors_logging.go): configura cabeceras Access-Control-Allow-Origin, metodos permitidos, cabeceras personalizadas (Authorization, Idempotency-Key) y responde 204 No Content ante peticiones preflight OPTIONS.
 
-Crear: valida datos del vehiculo y cliente, acumula cantidades por repuesto para verificar disponibilidad real en inventario y completa automaticamente la descripcion y el precio de venta vigente desde el catalogo cuando no se especifican en la peticion.
+Logging estructurado (cors_logging.go): utiliza log/slog y un statusRecorder para registrar en formato JSON el metodo, ruta, codigo de estado HTTP, duracion en milisegundos e IP remota de cada peticion.
 
-Listar, ObtenerPorID y Cancelar: consulta ordenes por estado (abierta, completada, cancelada), recupera sus items asociados y permite cancelar ordenes que aun permanecen abiertas.
+Idempotencia (idempotency.go): intercepta peticiones POST que incluyan la cabecera Idempotency-Key. Consulta la tabla idempotency_keys en PostgreSQL y, si la clave ya fue utilizada en el mismo endpoint, devuelve inmediatamente el codigo y cuerpo almacenados agregando la cabecera X-Idempotent-Replay: true sin duplicar registros en la base de datos.
 
-Cerrar: coordina de forma atomica (ACID) mediante UnitOfWork cuatro operaciones criticas dentro de una misma transaccion:
+Enrutador y punto de entrada con apagado ordenado (interfaces/http/router.go y cmd/api/main.go)
 
-Bloquea cada repuesto involucrado con GetByIDForUpdate, verifica stock suficiente y descuenta las unidades consumidas.
+En router.go se configuraron las rutas utilizando http.NewServeMux con patrones explicitos de metodo y ruta, incluyendo el endpoint GET /health para verificacion de disponibilidad.
 
-Calcula subtotales discriminando mano de obra de repuestos.
-
-Aplica aritmetica entera exacta en centavos (sin float64) para calcular el recargo segun condicion de cobro (0%, 3% o 5%), el total final, el importe neto gravado (Total / 1.21) y el IVA (21%).
-
-Marca la orden como completada y registra automaticamente el asiento de ingreso en movimientos_caja discriminando mano de obra y repuestos.
-
-Libro de caja y balance mensual (application/caja_usecase.go)
-
-Se implemento CajaUseCase para el control financiero operativo:
-
-RegistrarEgreso: valida categorias operativas (repuestos, insumos, administracion, gastos_diarios, sueldos, cheques), exige montos positivos y admite fechas en formato YYYY-MM-DD o RFC3339.
-
-ObtenerResumenMensual: calcula el rango temporal del periodo solicitado (formato YYYY-MM, tomando el mes actual por defecto) y devuelve los totales de mano de obra, repuestos, ingresos, egresos, balance neto y el listado de movimientos del mes.
+En cmd/api/main.go se realizo la inyeccion de dependencias conectando el pool de PostgreSQL y SQLUnitOfWork con los casos de uso y handlers. Se configuro el servidor HTTP con timeouts explicitos de lectura, escritura e inactividad, y se implemento graceful shutdown mediante signal.NotifyContext para interceptar señales SIGINT y SIGTERM, dejando de aceptar conexiones nuevas y finalizando las peticiones en curso antes de cerrar la aplicacion.
 
 Verificacion del capitulo
 
-Para comprobar la compilacion y el aislamiento de dependencias de la capa application desde la raiz del proyecto:
+Para compilar, levantar el servidor y comprobar el funcionamiento de los endpoints y la idempotencia:
 
-Compilar todos los paquetes: go build ./...
+Compilar y verificar analisis estatico: make build && go vet ./...
 
-Analizar posibles errores estaticos: go vet ./...
+Iniciar el servidor cargando variables de entorno: set -a && source .env && set +a && ./tmp/taller-frenos-api
 
-Verificar que application no importe paquetes de infraestructura ni HTTP: go list -f '{{.Imports}}' ./application
+Verificar disponibilidad: curl -i http://localhost:8080/health
+
+Probar alta idempotente enviando dos peticiones POST consecutivas a /api/v1/repuestos con la misma cabecera Idempotency-Key y verificar la cabecera X-Idempotent-Replay: true en la segunda respuesta.
