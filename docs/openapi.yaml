@@ -1,0 +1,499 @@
+openapi: 3.0.3
+info:
+  title: Taller de Frenos API
+  version: 1.0.0
+  description: >
+    API REST en Go con Clean Architecture para la gestión operativa y financiera
+    de un taller de frenos. Incluye control transaccional de stock (ACID), órdenes
+    de trabajo, cálculo exacto en centavos de recargos e IVA (21%), libro de caja,
+    autenticación JWT con roles (RBAC), exportación PDF/CSV y métricas Prometheus.
+
+servers:
+  - url: http://localhost:8080
+    description: Servidor local / Docker Compose
+
+tags:
+  - name: Sistema
+  - name: Autenticación
+  - name: Inventario
+  - name: Órdenes de Trabajo
+  - name: Caja y Reportes
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Clave única por operación POST para evitar duplicados ante reintentos de red.
+      schema:
+        type: string
+        example: req-repuesto-001
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: datos de entrada inválidos
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          example: admin
+        password:
+          type: string
+          example: AdminTaller2026
+
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+
+    RegistrarUsuarioRequest:
+      type: object
+      required: [username, password, rol]
+      properties:
+        username:
+          type: string
+          minLength: 3
+          example: mecanico1
+        password:
+          type: string
+          minLength: 6
+          example: TallerOp2026
+        rol:
+          type: string
+          enum: [admin, operador]
+
+    CrearRepuestoRequest:
+      type: object
+      required: [codigo, nombre, categoria, stock_actual, stock_minimo, precio_costo_centavos, precio_venta_centavos]
+      properties:
+        codigo:
+          type: string
+          example: PAST-001
+        nombre:
+          type: string
+          example: Juego Pastillas Delanteras VW Gol
+        categoria:
+          type: string
+          enum: [pastillas, discos, campanas, hidraulica, liquidos, otros]
+        stock_actual:
+          type: integer
+          minimum: 0
+          example: 10
+        stock_minimo:
+          type: integer
+          minimum: 0
+          example: 3
+        precio_costo_centavos:
+          type: integer
+          format: int64
+          example: 1800000
+        precio_venta_centavos:
+          type: integer
+          format: int64
+          example: 2850000
+
+    AjustarStockRequest:
+      type: object
+      required: [delta]
+      properties:
+        delta:
+          type: integer
+          description: Cantidad positiva (reposición) o negativa (ajuste).
+          example: 5
+
+    CrearItemOrdenRequest:
+      type: object
+      required: [tipo, cantidad]
+      properties:
+        tipo:
+          type: string
+          enum: [mano_obra, repuesto]
+        repuesto_id:
+          type: integer
+          nullable: true
+          example: 1
+        descripcion:
+          type: string
+          example: Cambio de pastillas delanteras
+        cantidad:
+          type: integer
+          minimum: 1
+          example: 1
+        precio_unitario_centavos:
+          type: integer
+          format: int64
+          example: 3500000
+
+    CrearOrdenRequest:
+      type: object
+      required: [patente, vehiculo, cliente_nombre, items]
+      properties:
+        patente:
+          type: string
+          example: AD123BC
+        vehiculo:
+          type: string
+          example: VW Gol Trend 1.6
+        cliente_nombre:
+          type: string
+          example: Carlos Gomez
+        cliente_telefono:
+          type: string
+          example: "2494551122"
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/CrearItemOrdenRequest'
+
+    CerrarOrdenRequest:
+      type: object
+      required: [porcentaje_recargo]
+      properties:
+        porcentaje_recargo:
+          type: integer
+          enum: [0, 3, 5]
+          example: 3
+
+    RegistrarEgresoRequest:
+      type: object
+      required: [categoria, monto_total_centavos, descripcion]
+      properties:
+        categoria:
+          type: string
+          enum: [repuestos, insumos, administracion, gastos_diarios, sueldos, cheques]
+        monto_total_centavos:
+          type: integer
+          format: int64
+          minimum: 1
+          example: 4500000
+        descripcion:
+          type: string
+          example: Compra de discos y pastillas proveedor local
+        fecha:
+          type: string
+          format: date
+          example: "2026-12-15"
+
+paths:
+  /health:
+    get:
+      tags: [Sistema]
+      summary: Verificación de estado del servicio
+      responses:
+        "200":
+          description: Servicio operativo
+
+  /metrics:
+    get:
+      tags: [Sistema]
+      summary: Métricas RED en formato Prometheus
+      responses:
+        "200":
+          description: Métricas expuestas para scraping
+
+  /api/v1/auth/login:
+    post:
+      tags: [Autenticación]
+      summary: Iniciar sesión y obtener Access + Refresh Token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        "200":
+          description: Autenticación exitosa
+        "401":
+          description: Credenciales inválidas
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Autenticación]
+      summary: Renovar par de tokens mediante Refresh Token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        "200":
+          description: Nuevo par de tokens emitido
+        "401":
+          description: Refresh token inválido o expirado
+
+  /api/v1/auth/me:
+    get:
+      tags: [Autenticación]
+      summary: Obtener datos del usuario autenticado
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Perfil del usuario activo
+
+  /api/v1/auth/usuarios:
+    post:
+      tags: [Autenticación]
+      summary: Registrar un nuevo usuario (solo admin)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegistrarUsuarioRequest'
+      responses:
+        "201":
+          description: Usuario creado
+        "403":
+          description: Requiere rol admin
+        "409":
+          description: Nombre de usuario duplicado
+
+  /api/v1/repuestos:
+    get:
+      tags: [Inventario]
+      summary: Listar repuestos del catálogo
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: stock_bajo
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Lista de repuestos
+    post:
+      tags: [Inventario]
+      summary: Dar de alta un repuesto (solo admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CrearRepuestoRequest'
+      responses:
+        "201":
+          description: Repuesto creado
+        "403":
+          description: Requiere rol admin
+
+  /api/v1/repuestos/{id}/stock:
+    patch:
+      tags: [Inventario]
+      summary: Ajustar existencias de un repuesto con bloqueo FOR UPDATE (solo admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AjustarStockRequest'
+      responses:
+        "200":
+          description: Stock actualizado
+        "409":
+          description: Stock resultante negativo
+
+  /api/v1/ordenes:
+    get:
+      tags: [Órdenes de Trabajo]
+      summary: Listar órdenes de trabajo
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: estado
+          in: query
+          schema:
+            type: string
+            enum: [abierta, completada, cancelada]
+      responses:
+        "200":
+          description: Listado de órdenes
+    post:
+      tags: [Órdenes de Trabajo]
+      summary: Crear una nueva orden de trabajo
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CrearOrdenRequest'
+      responses:
+        "201":
+          description: Orden creada en estado abierta
+        "409":
+          description: Stock insuficiente
+
+  /api/v1/ordenes/{id}:
+    get:
+      tags: [Órdenes de Trabajo]
+      summary: Consultar detalle completo de una orden e ítems
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Detalle de la orden
+        "404":
+          description: Orden no encontrada
+
+  /api/v1/ordenes/{id}/cerrar:
+    post:
+      tags: [Órdenes de Trabajo]
+      summary: Cerrar orden, descontar inventario, calcular recargo/IVA y registrar ingreso en caja
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CerrarOrdenRequest'
+      responses:
+        "200":
+          description: Orden completada transaccionalmente
+        "400":
+          description: Porcentaje de recargo inválido
+        "409":
+          description: Stock insuficiente u orden no abierta
+
+  /api/v1/ordenes/{id}/cancelar:
+    post:
+      tags: [Órdenes de Trabajo]
+      summary: Cancelar una orden abierta (solo admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Orden cancelada
+
+  /api/v1/ordenes/{id}/comprobante.pdf:
+    get:
+      tags: [Caja y Reportes]
+      summary: Descargar comprobante de servicio en PDF
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Archivo PDF descargable
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+
+  /api/v1/caja/egresos:
+    post:
+      tags: [Caja y Reportes]
+      summary: Registrar un egreso operativo en caja (solo admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegistrarEgresoRequest'
+      responses:
+        "201":
+          description: Egreso registrado
+
+  /api/v1/caja/resumen:
+    get:
+      tags: [Caja y Reportes]
+      summary: Obtener balance mensual discriminado de caja (solo admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: mes
+          in: query
+          description: Período en formato YYYY-MM (por defecto mes actual)
+          schema:
+            type: string
+            example: "2026-12"
+      responses:
+        "200":
+          description: Resumen mensual y movimientos
+
+  /api/v1/caja/exportar.csv:
+    get:
+      tags: [Caja y Reportes]
+      summary: Exportar planilla mensual de caja en formato CSV (solo admin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: mes
+          in: query
+          schema:
+            type: string
+            example: "2026-12"
+      responses:
+        "200":
+          description: Archivo CSV descargable
+          content:
+            text/csv:
+              schema:
+                type: string
