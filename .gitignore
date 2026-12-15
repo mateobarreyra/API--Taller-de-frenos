@@ -1,0 +1,6 @@
+# Binarios y temporales de Air
+tmp/
+taller-frenos-api
+
+# Variables de entorno locales
+.env

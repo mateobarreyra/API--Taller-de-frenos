@@ -1,0 +1,9 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  cmd = "make build"
+  entrypoint = ["./tmp/taller-frenos-api"]
+  include_ext = ["go", "sql", "yaml"]
+  exclude_dir = ["tmp", "vendor", "db/migrations"]
+  delay = 500
