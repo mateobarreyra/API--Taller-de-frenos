@@ -1,51 +1,53 @@
-Capitulo 4: Capa HTTP REST, Idempotencia, CORS y Graceful Shutdown
+Capitulo 5: Autenticacion JWT (HS256), Refresh Token, bcrypt y Control de Acceso por Roles (RBAC)
 
-En esta cuarta etapa se construyo la capa de presentacion HTTP en interfaces/http/ y el punto de entrada del servidor en cmd/api/main.go. Los handlers actuan unicamente como adaptadores de frontera entre HTTP y los casos de uso de application/, delegando toda la logica de negocio y trabajando exclusivamente con DTOs.
+En esta quinta etapa se incorporo la capa de autenticacion y autorizacion sin estado (stateless) en la API, protegiendo las operaciones del taller mediante tokens JWT firmados con algoritmo HS256, encriptacion de contraseñas con bcrypt y control de permisos basado en roles (admin y operador).
 
-Respuestas uniformes y traduccion de errores (interfaces/http/handlers/response.go)
+Errores semanticos de autenticacion y autorizacion (domain/errors.go y response.go)
 
-Se estandarizo la comunicacion JSON y el manejo de errores en toda la API:
+Se ampliaron los errores del dominio para distinguir entre falta de credenciales validas y falta de privilegios:
 
-WriteJSON: serializa todas las respuestas exitosas bajo el formato uniforme {"data": ...} con cabecera Content-Type application/json.
+ErrNoAutorizado: mapeado en la capa HTTP al codigo 401 Unauthorized cuando el token esta ausente, mal formado, expirado o tiene firma invalida.
 
-WriteError: traduce los errores semanticos del dominio a codigos de estado HTTP sin exponer detalles internos de PostgreSQL (400 Bad Request para validaciones y recargos invalidos, 401 Unauthorized para credenciales, 404 Not Found para recursos inexistentes, 409 Conflict para conflictos de unicidad, stock insuficiente u ordenes ya cerradas, y 500 Internal Server Error para fallos no controlados).
+ErrProhibido: mapeado al codigo 403 Forbidden cuando un usuario autenticado intenta ejecutar una accion reservada para otro rol.
 
-DecodeJSON y ParseIDParam: decodifican el cuerpo JSON rechazando campos desconocidos (DisallowUnknownFields) y validan identificadores numericos positivos en las rutas.
+Caso de uso de autenticacion y gestion de tokens (application/auth_usecase.go)
 
-Handlers RESTful por recurso (interfaces/http/handlers/)
+Se implemento AuthUseCase junto con los contratos DTO (LoginRequest, RefreshTokenRequest, RegistrarUsuarioRequest, UsuarioResponse, TokenPairResponse y TokenClaims):
 
-Se implementaron tres manejadores desacoplados que traducen peticiones HTTP a DTOs de entrada y salida:
+Seguridad de contraseñas: uso de bcrypt (bcrypt.GenerateFromPassword y bcrypt.CompareHashAndPassword) para almacenar y verificar hashes seguros sin guardar claves en texto plano.
 
-repuestos_handler.go: gestiona GET /api/v1/repuestos (con filtro opcional ?stock_bajo=true), POST /api/v1/repuestos y PATCH /api/v1/repuestos/{id}/stock.
+Doble token JWT (HS256): al autenticarse en Login o renovar sesion en Refresh, se genera un Access Token con vigencia de 15 minutos para operar contra la API y un Refresh Token con vigencia de 7 dias para obtener un nuevo par de credenciales.
 
-ordenes_handler.go: gestiona GET /api/v1/ordenes (con filtro opcional ?estado=abierta|completada|cancelada), POST /api/v1/ordenes, GET /api/v1/ordenes/{id}, POST /api/v1/ordenes/{id}/cerrar y POST /api/v1/ordenes/{id}/cancelar.
+Inicializacion automatica de administrador: mediante EnsureAdminInicial, al arrancar el servidor en cmd/api/main.go se verifica la existencia del usuario administrador configurado en las variables de entorno (ADMIN_USER y ADMIN_PASS) y se crea automaticamente si aun no existe en PostgreSQL.
 
-caja_handler.go: gestiona POST /api/v1/caja/egresos y GET /api/v1/caja/resumen (con parametro opcional ?mes=YYYY-MM).
+Propagacion limpia de claims: las funciones WithUserClaims y GetUserClaims residen en application/ para transportar la identidad del usuario en context.Context sin generar ciclos de importacion entre middlewares y handlers.
 
-Middlewares transversales (interfaces/http/middleware/)
+Middlewares de seguridad (interfaces/http/middleware/auth.go)
 
-Se incorporaron middlewares encadenados sobre el enrutador principal:
+Se crearon dos middlewares componibles para proteger rutas especificas:
 
-CORS (cors_logging.go): configura cabeceras Access-Control-Allow-Origin, metodos permitidos, cabeceras personalizadas (Authorization, Idempotency-Key) y responde 204 No Content ante peticiones preflight OPTIONS.
+RequireAuth: lee la cabecera Authorization con esquema Bearer, valida la firma y expiracion del Access Token mediante AuthUseCase e inyecta los TokenClaims en el contexto de la peticion.
 
-Logging estructurado (cors_logging.go): utiliza log/slog y un statusRecorder para registrar en formato JSON el metodo, ruta, codigo de estado HTTP, duracion en milisegundos e IP remota de cada peticion.
+RequireRole: verifica los claims inyectados en el contexto y comprueba si el rol del usuario pertenece a la lista de roles permitidos para el endpoint.
 
-Idempotencia (idempotency.go): intercepta peticiones POST que incluyan la cabecera Idempotency-Key. Consulta la tabla idempotency_keys en PostgreSQL y, si la clave ya fue utilizada en el mismo endpoint, devuelve inmediatamente el codigo y cuerpo almacenados agregando la cabecera X-Idempotent-Replay: true sin duplicar registros en la base de datos.
+Endpoints de autenticacion y matriz de permisos (auth_handler.go y router.go)
 
-Enrutador y punto de entrada con apagado ordenado (interfaces/http/router.go y cmd/api/main.go)
+En interfaces/http/handlers/auth_handler.go se implementaron los manejadores para Login, Refresh, Perfil y RegistrarUsuario. En interfaces/http/router.go se reorganizaron las rutas en tres niveles de acceso:
 
-En router.go se configuraron las rutas utilizando http.NewServeMux con patrones explicitos de metodo y ruta, incluyendo el endpoint GET /health para verificacion de disponibilidad.
+Rutas publicas: GET /health, POST /api/v1/auth/login y POST /api/v1/auth/refresh.
 
-En cmd/api/main.go se realizo la inyeccion de dependencias conectando el pool de PostgreSQL y SQLUnitOfWork con los casos de uso y handlers. Se configuro el servidor HTTP con timeouts explicitos de lectura, escritura e inactividad, y se implemento graceful shutdown mediante signal.NotifyContext para interceptar señales SIGINT y SIGTERM, dejando de aceptar conexiones nuevas y finalizando las peticiones en curso antes de cerrar la aplicacion.
+Rutas autenticadas (roles admin y operador): GET /api/v1/auth/me, consulta de inventario (GET /api/v1/repuestos) y gestion operativa de ordenes de trabajo (GET /api/v1/ordenes, POST /api/v1/ordenes, GET /api/v1/ordenes/{id} y POST /api/v1/ordenes/{id}/cerrar).
+
+Rutas exclusivas de administrador (rol admin): alta de usuarios (POST /api/v1/auth/usuarios), creacion y ajuste de stock de repuestos (POST /api/v1/repuestos y PATCH /api/v1/repuestos/{id}/stock), cancelacion de ordenes (POST /api/v1/ordenes/{id}/cancelar) y gestion de caja (POST /api/v1/caja/egresos y GET /api/v1/caja/resumen).
 
 Verificacion del capitulo
 
-Para compilar, levantar el servidor y comprobar el funcionamiento de los endpoints y la idempotencia:
+Para compilar y comprobar las reglas de autenticacion y roles desde la terminal:
 
-Compilar y verificar analisis estatico: make build && go vet ./...
+Compilar y ejecutar analisis estatico: make build && go vet ./...
 
-Iniciar el servidor cargando variables de entorno: set -a && source .env && set +a && ./tmp/taller-frenos-api
+Verificar rechazo sin token (401 Unauthorized): realizar una peticion GET a /api/v1/caja/resumen sin cabecera Authorization.
 
-Verificar disponibilidad: curl -i http://localhost:8080/health
+Obtener credenciales de administrador: enviar POST a /api/v1/auth/login con las credenciales configuradas en .env para recibir access_token y refresh_token.
 
-Probar alta idempotente enviando dos peticiones POST consecutivas a /api/v1/repuestos con la misma cabecera Idempotency-Key y verificar la cabecera X-Idempotent-Replay: true en la segunda respuesta.
+Validar aislamiento por rol (403 Forbidden): crear un usuario con rol operador mediante POST /api/v1/auth/usuarios usando el token de administrador, iniciar sesion con ese operador y verificar que recibe 403 Forbidden al consultar /api/v1/caja/resumen.
