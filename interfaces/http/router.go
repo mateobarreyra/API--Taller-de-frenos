@@ -31,13 +31,14 @@ func NewRouter(h Handlers, authUC *application.AuthUseCase, idempotencyRepo doma
 		return authRequired(current)
 	}
 
-	// --- Rutas Públicas ---
+	// --- Rutas Públicas y Observabilidad ---
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		handlers.WriteJSON(w, http.StatusOK, map[string]string{
 			"status":  "ok",
 			"service": "taller-frenos-api",
 		})
 	})
+	mux.Handle("GET /metrics", middleware.MetricsHandler())
 	mux.HandleFunc("POST /api/v1/auth/login", h.Auth.Login)
 	mux.HandleFunc("POST /api/v1/auth/refresh", h.Auth.Refresh)
 
@@ -61,6 +62,7 @@ func NewRouter(h Handlers, authUC *application.AuthUseCase, idempotencyRepo doma
 
 	var handler http.Handler = mux
 	handler = middleware.Idempotency(idempotencyRepo)(handler)
+	handler = middleware.Metrics(handler)
 	handler = middleware.Logging(handler)
 	handler = middleware.CORS(handler)
 
