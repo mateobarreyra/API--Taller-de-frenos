@@ -75,6 +75,7 @@ func main() {
 		Repuestos: handlers.NewRepuestosHandler(repuestosUC),
 		Ordenes:   handlers.NewOrdenesHandler(ordenesUC),
 		Caja:      handlers.NewCajaHandler(cajaUC),
+		Export:    handlers.NewExportHandler(ordenesUC, cajaUC),
 	}, authUC, store.Idempotency())
 
 	port := getEnv("APP_PORT", "8080")

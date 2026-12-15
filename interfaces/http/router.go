@@ -14,6 +14,7 @@ type Handlers struct {
 	Repuestos *handlers.RepuestosHandler
 	Ordenes   *handlers.OrdenesHandler
 	Caja      *handlers.CajaHandler
+	Export    *handlers.ExportHandler
 }
 
 func NewRouter(h Handlers, authUC *application.AuthUseCase, idempotencyRepo domain.IdempotencyRepository) http.Handler {
@@ -22,7 +23,6 @@ func NewRouter(h Handlers, authUC *application.AuthUseCase, idempotencyRepo doma
 	authRequired := middleware.RequireAuth(authUC)
 	adminOnly := middleware.RequireRole("admin")
 
-	// Helper para encadenar RequireAuth (+ RequireRole opcional) por ruta
 	protect := func(fn http.HandlerFunc, extra ...func(http.Handler) http.Handler) http.Handler {
 		var current http.Handler = fn
 		for i := len(extra) - 1; i >= 0; i-- {
@@ -48,6 +48,7 @@ func NewRouter(h Handlers, authUC *application.AuthUseCase, idempotencyRepo doma
 	mux.Handle("POST /api/v1/ordenes", protect(h.Ordenes.Crear))
 	mux.Handle("GET /api/v1/ordenes/{id}", protect(h.Ordenes.ObtenerPorID))
 	mux.Handle("POST /api/v1/ordenes/{id}/cerrar", protect(h.Ordenes.Cerrar))
+	mux.Handle("GET /api/v1/ordenes/{id}/comprobante.pdf", protect(h.Export.DescargarComprobanteOrden))
 
 	// --- Rutas Exclusivas de Administrador (admin) ---
 	mux.Handle("POST /api/v1/auth/usuarios", protect(h.Auth.RegistrarUsuario, adminOnly))
@@ -56,6 +57,7 @@ func NewRouter(h Handlers, authUC *application.AuthUseCase, idempotencyRepo doma
 	mux.Handle("POST /api/v1/ordenes/{id}/cancelar", protect(h.Ordenes.Cancelar, adminOnly))
 	mux.Handle("POST /api/v1/caja/egresos", protect(h.Caja.RegistrarEgreso, adminOnly))
 	mux.Handle("GET /api/v1/caja/resumen", protect(h.Caja.ObtenerResumenMensual, adminOnly))
+	mux.Handle("GET /api/v1/caja/exportar.csv", protect(h.Export.ExportarCajaCSV, adminOnly))
 
 	var handler http.Handler = mux
 	handler = middleware.Idempotency(idempotencyRepo)(handler)
