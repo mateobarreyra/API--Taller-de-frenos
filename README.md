@@ -1,71 +1,61 @@
-Capitulo 2: Dominio, Puertos y Unit of Work en PostgreSQL
+Capitulo 3: Casos de Uso, DTOs y Logica Financiera del Taller
 
-En esta segunda etapa se implemento el nucleo del negocio en domain/ y los adaptadores de persistencia en infrastructure/postgres/, aplicando la regla de dependencia de Onion / Clean Architecture y el patron Unit of Work para asegurar transacciones atomicas (ACID) sin acoplar la logica de negocio a sqlc ni a database/sql.
+En esta tercera etapa se implemento la capa de logica de aplicacion en application/, respetando la regla de dependencia de Clean Architecture: este paquete depende unicamente de las interfaces y entidades definidas en domain/ y de la biblioteca estandar de Go, sin importar detalles de HTTP ni de base de datos.
 
-Arquitectura y regla de dependencia
+Desacoplamiento mediante DTOs (application/dto.go)
 
-Se separo el centro de la aplicacion de los detalles de infraestructura mediante inversion de dependencias:
+Se definieron estructuras de transferencia de datos (Data Transfer Objects) para separar el contrato externo de la API de las entidades internas del dominio:
 
-domain/: define las entidades puras, los errores del negocio y las interfaces de persistencia. No importa librerias externas ni paquetes de base de datos o HTTP; solo utiliza paquetes de la biblioteca estandar de Go (context, errors, time).
+Repuestos: CrearRepuestoRequest, AjustarStockRequest y RepuestoResponse (incluye el indicador calculado stock_bajo cuando el stock actual es menor o igual al minimo).
 
-infrastructure/postgres/: depende de domain/ para implementar sus interfaces y adaptar las consultas generadas por sqlc.
+Ordenes de trabajo: CrearOrdenRequest, CrearItemOrdenRequest, CerrarOrdenRequest, OrdenResponse e ItemOrdenResponse (calcula subtotal_centavos por renglon).
 
-Entidades y errores del dominio (domain/entities.go y domain/errors.go)
+Caja: RegistrarEgresoRequest, MovimientoCajaResponse y ResumenCajaResponse.
 
-En domain/errors.go se definieron errores semanticos propios del taller de frenos (ErrNotFound, ErrConflict, ErrValidacion, ErrStockInsuficiente, ErrOrdenNoAbierta, ErrRecargoInvalido y ErrCredencialesInvalidas) para desacoplar las reglas del negocio de los errores tecnicos de SQL.
+Mappers explicitos (MapRepuestoToDTO, MapOrdenToDTO y MapMovimientoToDTO) para transformar entidades del dominio hacia los contratos de respuesta.
 
-En domain/entities.go se modelaron las estructuras centrales del dominio con montos expresados en centavos (int64):
+Gestion de inventario de repuestos (application/repuestos_usecase.go)
 
-Usuario: datos de acceso y rol (admin u operador).
+Se implemento RepuestosUseCase para administrar el catalogo y las existencias del taller:
 
-Repuesto: codigo, nombre, categoria, stock actual, stock minimo y precios de costo y venta en centavos.
+Crear: normaliza codigo en mayusculas y categoria en minusculas, valida categorias permitidas (pastillas, discos, campanas, hidraulica, liquidos, otros) y rechaza stocks o precios negativos.
 
-OrdenTrabajo: datos del cliente y vehiculo, estado de la orden, porcentaje de recargo (0, 3 o 5) y desglose de subtotales, recargo, neto e IVA.
+Listar: devuelve el inventario completo o filtrado por articulos con stock bajo.
 
-ItemOrden: renglones de una orden diferenciando mano de obra de repuestos.
+AjustarStock: ejecuta una transaccion mediante UnitOfWork bloqueando la fila del repuesto con GetByIDForUpdate (SELECT ... FOR UPDATE) para impedir que un descuento deje el stock en valores negativos.
 
-MovimientoCaja y ResumenCaja: asientos de ingresos o egresos y balance del periodo.
+Ordenes de trabajo y cierre financiero transaccional (application/ordenes_usecase.go)
 
-IdempotencyRecord: registro de peticiones procesadas para evitar duplicados ante reintentos.
+Se implemento OrdenesUseCase para gestionar el ciclo de vida completo de una orden de reparacion:
 
-Puertos de persistencia y contrato Unit of Work (domain/repositories.go)
+Crear: valida datos del vehiculo y cliente, acumula cantidades por repuesto para verificar disponibilidad real en inventario y completa automaticamente la descripcion y el precio de venta vigente desde el catalogo cuando no se especifican en la peticion.
 
-Se declararon las interfaces de salida que consumiran los casos de uso:
+Listar, ObtenerPorID y Cancelar: consulta ordenes por estado (abierta, completada, cancelada), recupera sus items asociados y permite cancelar ordenes que aun permanecen abiertas.
 
-UsuarioRepository, RepuestoRepository, OrdenRepository, CajaRepository e IdempotencyRepository.
+Cerrar: coordina de forma atomica (ACID) mediante UnitOfWork cuatro operaciones criticas dentro de una misma transaccion:
 
-RepositoryProvider: agrupa el acceso a todos los repositorios vinculados a una misma unidad transaccional.
+Bloquea cada repuesto involucrado con GetByIDForUpdate, verifica stock suficiente y descuenta las unidades consumidas.
 
-UnitOfWork: define el contrato Execute(ctx, fn) para ejecutar multiples operaciones de escritura dentro de una transaccion atomica sin exponer sql.Tx al resto de la aplicacion.
+Calcula subtotales discriminando mano de obra de repuestos.
 
-Pool de conexiones PostgreSQL (infrastructure/postgres/db.go)
+Aplica aritmetica entera exacta en centavos (sin float64) para calcular el recargo segun condicion de cobro (0%, 3% o 5%), el total final, el importe neto gravado (Total / 1.21) y el IVA (21%).
 
-Se implemento ConnectDB utilizando database/sql junto con el driver pgx/v5/stdlib. Se configuro el pool de conexiones (maximo 25 conexiones abiertas, 5 inactivas y tiempo de vida de 5 minutos) y se valido la disponibilidad inicial de PostgreSQL mediante PingContext con un timeout de 5 segundos.
+Marca la orden como completada y registra automaticamente el asiento de ingreso en movimientos_caja discriminando mano de obra y repuestos.
 
-Adaptadores de repositorio y mapeo de errores (infrastructure/postgres/repositories.go)
+Libro de caja y balance mensual (application/caja_usecase.go)
 
-Se implementaron los cinco repositorios concretos (usuarioRepo, repuestoRepo, ordenRepo, cajaRepo e idempotencyRepo) delegando las consultas al codigo tipado de sqlc:
+Se implemento CajaUseCase para el control financiero operativo:
 
-Conversion entre tipos SQL anulables (sql.NullInt32, sql.NullTime) y punteros o tipos limpios de Go en domain/.
+RegistrarEgreso: valida categorias operativas (repuestos, insumos, administracion, gastos_diarios, sueldos, cheques), exige montos positivos y admite fechas en formato YYYY-MM-DD o RFC3339.
 
-Bloqueo pesimista de filas mediante GetByIDForUpdate (SELECT ... FOR UPDATE) para evitar condiciones de carrera al descontar stock.
-
-Traduccion centralizada de errores de base de datos con mapDBError, convirtiendo sql.ErrNoRows en domain.ErrNotFound y el codigo PostgreSQL 23505 (violacion de unicidad) en domain.ErrConflict.
-
-Implementacion del patron Unit of Work (infrastructure/postgres/uow.go)
-
-Se implemento SQLUnitOfWork sobre *sql.DB con dos modos de uso:
-
-Store(): devuelve los repositorios respaldados por el pool general para operaciones simples fuera de transaccion explicita.
-
-Execute(ctx, fn): inicia una transaccion SQL con BeginTx, construye un sqlStore respaldado por sql.Tx, ejecuta Rollback() automatico si ocurre cualquier error y confirma los cambios con Commit() cuando todas las operaciones finalizan correctamente.
+ObtenerResumenMensual: calcula el rango temporal del periodo solicitado (formato YYYY-MM, tomando el mes actual por defecto) y devuelve los totales de mano de obra, repuestos, ingresos, egresos, balance neto y el listado de movimientos del mes.
 
 Verificacion del capitulo
 
-Para comprobar la compilacion, el aislamiento del dominio y la integridad de dependencias desde la raiz del proyecto:
+Para comprobar la compilacion y el aislamiento de dependencias de la capa application desde la raiz del proyecto:
 
-Sincronizar dependencias: go mod tidy
+Compilar todos los paquetes: go build ./...
 
-Compilar y verificar los paquetes: go build ./domain/... ./infrastructure/postgres/... && go vet ./domain/... ./infrastructure/postgres/...
+Analizar posibles errores estaticos: go vet ./...
 
-Comprobar que domain solo importa paquetes estandar: go list -f '{{.Imports}}' ./domain
+Verificar que application no importe paquetes de infraestructura ni HTTP: go list -f '{{.Imports}}' ./application
