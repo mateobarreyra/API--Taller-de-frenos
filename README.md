@@ -1,53 +1,55 @@
-Capitulo 5: Autenticacion JWT (HS256), Refresh Token, bcrypt y Control de Acceso por Roles (RBAC)
+Capitulo 6: Exportacion de Comprobantes PDF y Reportes Mensuales CSV
 
-En esta quinta etapa se incorporo la capa de autenticacion y autorizacion sin estado (stateless) en la API, protegiendo las operaciones del taller mediante tokens JWT firmados con algoritmo HS256, encriptacion de contraseñas con bcrypt y control de permisos basado en roles (admin y operador).
+En esta sexta etapa se incorporo la generacion de documentos descargables en el paquete infrastructure/export/ junto con sus endpoints HTTP correspondientes, permitiendo emitir comprobantes de servicio en formato PDF para los clientes del taller y exportar la planilla contable mensual en formato CSV.
 
-Errores semanticos de autenticacion y autorizacion (domain/errors.go y response.go)
+Generacion de comprobantes PDF por orden (infrastructure/export/pdf_comprobante.go)
 
-Se ampliaron los errores del dominio para distinguir entre falta de credenciales validas y falta de privilegios:
+Se implemento GenerarComprobanteOrdenPDF utilizando la libreria github.com/go-pdf/fpdf sobre hoja A4:
 
-ErrNoAutorizado: mapeado en la capa HTTP al codigo 401 Unauthorized cuando el token esta ausente, mal formado, expirado o tiene firma invalida.
+Formateo monetario local: la funcion auxiliar formatPesosARS convierte los montos almacenados en centavos (int64) a representacion en pesos argentinos con separador de miles y dos decimales ($ XX.XXX,XX).
 
-ErrProhibido: mapeado al codigo 403 Forbidden cuando un usuario autenticado intenta ejecutar una accion reservada para otro rol.
+Encabezado y datos del vehiculo: muestra el numero de orden, estado actual, fecha de ingreso o cierre y un bloque con nombre y telefono del cliente, modelo del vehiculo y patente.
 
-Caso de uso de autenticacion y gestion de tokens (application/auth_usecase.go)
+Detalle de items: renderiza una tabla discriminando renglones de mano de obra y repuestos con descripcion, cantidad, precio unitario y subtotal.
 
-Se implemento AuthUseCase junto con los contratos DTO (LoginRequest, RefreshTokenRequest, RegistrarUsuarioRequest, UsuarioResponse, TokenPairResponse y TokenClaims):
+Desglose financiero: si la orden esta abierta calcula los subtotales acumulados hasta el momento; si esta completada detalla subtotal de mano de obra, subtotal de repuestos, porcentaje y monto de recargo aplicado (0%, 3% o 5%), importe neto gravado, IVA (21%) y total final.
 
-Seguridad de contraseñas: uso de bcrypt (bcrypt.GenerateFromPassword y bcrypt.CompareHashAndPassword) para almacenar y verificar hashes seguros sin guardar claves en texto plano.
+Exportacion mensual de caja en CSV (infrastructure/export/csv_caja.go)
 
-Doble token JWT (HS256): al autenticarse en Login o renovar sesion en Refresh, se genera un Access Token con vigencia de 15 minutos para operar contra la API y un Refresh Token con vigencia de 7 dias para obtener un nuevo par de credenciales.
+Se implemento GenerarReporteCajaCSV utilizando el paquete estandar encoding/csv:
 
-Inicializacion automatica de administrador: mediante EnsureAdminInicial, al arrancar el servidor en cmd/api/main.go se verifica la existencia del usuario administrador configurado en las variables de entorno (ADMIN_USER y ADMIN_PASS) y se crea automaticamente si aun no existe en PostgreSQL.
+Compatibilidad con planillas de calculo: escribe la marca BOM UTF-8 al inicio del archivo para asegurar la correcta visualizacion de acentos y caracteres especiales en Excel y LibreOffice Calc.
 
-Propagacion limpia de claims: las funciones WithUserClaims y GetUserClaims residen en application/ para transportar la identidad del usuario en context.Context sin generar ciclos de importacion entre middlewares y handlers.
+Detalle de movimientos: exporta cada asiento del periodo con columnas ID, Fecha, Tipo, Categoria, Orden_ID, Descripcion, Mano_Obra_ARS, Repuestos_ARS y Total_ARS formateadas con dos decimales mediante formatDecimalCSV.
 
-Middlewares de seguridad (interfaces/http/middleware/auth.go)
+Resumen consolidado: agrega al pie del archivo los totales mensuales de mano de obra, repuestos, ingresos, egresos y balance neto del periodo consultado.
 
-Se crearon dos middlewares componibles para proteger rutas especificas:
+Handler de exportacion y cabeceras HTTP (interfaces/http/handlers/export_handler.go)
 
-RequireAuth: lee la cabecera Authorization con esquema Bearer, valida la firma y expiracion del Access Token mediante AuthUseCase e inyecta los TokenClaims en el contexto de la peticion.
+Se creo ExportHandler conectando OrdenesUseCase y CajaUseCase con los generadores de infrastructure/export/:
 
-RequireRole: verifica los claims inyectados en el contexto y comprueba si el rol del usuario pertenece a la lista de roles permitidos para el endpoint.
+DescargarComprobanteOrden: obtiene la orden y sus items asociados, genera el PDF en memoria y responde con Content-Type application/pdf y cabecera Content-Disposition attachment para descargar comprobante-orden-{id}.pdf.
 
-Endpoints de autenticacion y matriz de permisos (auth_handler.go y router.go)
+ExportarCajaCSV: consulta el resumen mensual (parametro opcional ?mes=YYYY-MM), genera el CSV y responde con Content-Type text/csv; charset=utf-8 y descarga directa como caja-{periodo}.csv.
 
-En interfaces/http/handlers/auth_handler.go se implementaron los manejadores para Login, Refresh, Perfil y RegistrarUsuario. En interfaces/http/router.go se reorganizaron las rutas en tres niveles de acceso:
+Integracion en el enrutador y punto de entrada (router.go y cmd/api/main.go)
 
-Rutas publicas: GET /health, POST /api/v1/auth/login y POST /api/v1/auth/refresh.
+En interfaces/http/router.go se registraron los nuevos endpoints respetando la matriz de permisos por rol:
 
-Rutas autenticadas (roles admin y operador): GET /api/v1/auth/me, consulta de inventario (GET /api/v1/repuestos) y gestion operativa de ordenes de trabajo (GET /api/v1/ordenes, POST /api/v1/ordenes, GET /api/v1/ordenes/{id} y POST /api/v1/ordenes/{id}/cerrar).
+GET /api/v1/ordenes/{id}/comprobante.pdf: accesible para usuarios autenticados con rol admin u operador.
 
-Rutas exclusivas de administrador (rol admin): alta de usuarios (POST /api/v1/auth/usuarios), creacion y ajuste de stock de repuestos (POST /api/v1/repuestos y PATCH /api/v1/repuestos/{id}/stock), cancelacion de ordenes (POST /api/v1/ordenes/{id}/cancelar) y gestion de caja (POST /api/v1/caja/egresos y GET /api/v1/caja/resumen).
+GET /api/v1/caja/exportar.csv: restringido exclusivamente al rol admin mediante RequireRole("admin").
+
+En cmd/api/main.go se instancio ExportHandler inyectando los casos de uso de ordenes y caja dentro de la configuracion del servidor.
 
 Verificacion del capitulo
 
-Para compilar y comprobar las reglas de autenticacion y roles desde la terminal:
+Para sincronizar dependencias, compilar y probar la descarga real de ambos archivos desde la terminal:
 
-Compilar y ejecutar analisis estatico: make build && go vet ./...
+Sincronizar dependencias y compilar: go mod tidy && make build && go vet ./...
 
-Verificar rechazo sin token (401 Unauthorized): realizar una peticion GET a /api/v1/caja/resumen sin cabecera Authorization.
+Crear y cerrar una orden de trabajo con recargo mediante POST a /api/v1/ordenes y /api/v1/ordenes/1/cerrar usando un token de administrador.
 
-Obtener credenciales de administrador: enviar POST a /api/v1/auth/login con las credenciales configuradas en .env para recibir access_token y refresh_token.
+Descargar el comprobante PDF desde GET /api/v1/ordenes/1/comprobante.pdf y comprobar su estructura con el comando file.
 
-Validar aislamiento por rol (403 Forbidden): crear un usuario con rol operador mediante POST /api/v1/auth/usuarios usando el token de administrador, iniciar sesion con ese operador y verificar que recibe 403 Forbidden al consultar /api/v1/caja/resumen.
+Descargar el reporte mensual desde GET /api/v1/caja/exportar.csv y verificar las filas de movimientos y totales consolidados.
